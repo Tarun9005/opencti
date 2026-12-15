@@ -27,7 +27,6 @@ import {
 } from '../database/utils';
 import {
   BYPASS,
-  checkOTPValidationStatus,
   checkUserCanAccessStixElement,
   computeUserMemberAccessIds,
   isUserCanAccessStixElement,
@@ -38,14 +37,13 @@ import {
   isUserAccountActive,
   isUserInPlatformOrganization,
   KNOWLEDGE_ORGANIZATION_RESTRICT,
-  OTPValidationStatus,
   SYSTEM_USER,
   TAXIIAPI,
 } from '../utils/access';
 import { FROM_START_STR, streamEventId, utcDate } from '../utils/format';
 import { stixRefsExtractor } from '../schema/stixEmbeddedRelationship';
 import { ABSTRACT_STIX_CORE_RELATIONSHIP, ABSTRACT_STIX_OBJECT, buildRefRelationKey, ENTITY_TYPE_CONTAINER, STIX_TYPE_RELATION, STIX_TYPE_SIGHTING } from '../schema/general';
-import { isClientAbort, UnsupportedError } from '../config/errors';
+import { FORBIDDEN_ACCESS, isClientAbort, UnsupportedError } from '../config/errors';
 import { MARKING_FILTER } from '../utils/filtering/filtering-constants';
 import { findFiltersFromKey, isFilterGroupNotEmpty } from '../utils/filtering/filtering-utils';
 import { convertFiltersToQueryOptions } from '../utils/filtering/filtering-resolution';
@@ -212,22 +210,6 @@ export const authenticate = async (req, res, next) => {
   try {
     const context = await createAuthenticatedContext(req, res, 'stream');
     if (context.user) {
-      const otpStatus = checkOTPValidationStatus(context);
-      if (otpStatus !== OTPValidationStatus.VALID) {
-        switch (otpStatus) {
-          case OTPValidationStatus.ACTIVATION_REQUIRED:
-            res.statusMessage = 'You must activate your two-factor authentication to access this resource';
-            break;
-          case OTPValidationStatus.VALIDATION_REQUIRED:
-            res.statusMessage = 'You must validate your two-factor authentication to access this resource';
-            break;
-          default:
-            res.statusMessage = 'You are not authenticated, please check your credentials';
-            break;
-        }
-        sendErrorStatus(req, res, 401);
-        return;
-      }
       // This route doesn't go through the GraphQL `checkDraftInContext` middleware,
       // so validate the draft context explicitly before it is used by the stream processor.
       await checkDraftInContext(context);
@@ -322,22 +304,8 @@ export const authenticateForPublic = async (req, res, next) => {
     user: context.user ?? SYSTEM_USER,
     id: req.params.id,
   });
-  const otpValidationStatus = checkOTPValidationStatus(context);
   if (error || (!collection?.stream_public && !context.user)) {
     res.statusMessage = 'You are not authenticated, please check your credentials';
-    sendErrorStatus(req, res, 401);
-  } else if (!collection?.stream_public && otpValidationStatus !== OTPValidationStatus.VALID) {
-    switch (otpValidationStatus) {
-      case OTPValidationStatus.ACTIVATION_REQUIRED:
-        res.statusMessage = 'You must activate your two-factor authentication to access this resource';
-        break;
-      case OTPValidationStatus.VALIDATION_REQUIRED:
-        res.statusMessage = 'You must validate your two-factor authentication to access this resource';
-        break;
-      default:
-        res.statusMessage = 'You are not authenticated, please check your credentials';
-        break;
-    }
     sendErrorStatus(req, res, 401);
   } else {
     try {
@@ -345,7 +313,7 @@ export const authenticateForPublic = async (req, res, next) => {
       // so validate the draft context explicitly before it is used by the stream processor.
       await checkDraftInContext(context);
       const user = collection?.stream_public
-        ? await resolvePublicUser(context, collection.stream_public_user_id)
+        ? await resolvePublicUser(context, collection)
         : context.user;
       req.user = user;
       req.userId = user.id;
@@ -356,8 +324,18 @@ export const authenticateForPublic = async (req, res, next) => {
         context.user_inside_platform_organization = isUserInPlatformOrganization(user, settings);
       }
     } catch (e) {
+      // A caller error (public stream refused, public user misconfigured) is answered with its own status, like TAXII and CSV feeds
+      if (isUserFacingError(e)) {
+        // The refusal of a stream without public user is already logged once per stream; any other error is a misconfiguration to trace
+        if (e.extensions?.code !== FORBIDDEN_ACCESS) {
+          logApp.warn('Public stream refused', { cause: e, request_id: getRequestId(res) });
+        }
+        res.statusMessage = e.message;
+        sendErrorStatus(req, res, e.extensions?.data?.http_status ?? 500);
+        return;
+      }
       logApp.error('Error in public stream configuration', { cause: e, request_id: getRequestId(res) });
-      res.statusMessage = isUserFacingError(e) ? e.message : 'Public stream configuration error';
+      res.statusMessage = 'Public stream configuration error';
       sendErrorStatus(req, res, 500);
       return;
     }

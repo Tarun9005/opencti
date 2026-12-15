@@ -14,7 +14,7 @@ import * as session from '../../../../src/database/session';
 import * as listener from '../../../../src/listener/UserActionListener';
 import * as redis from '../../../../src/database/redis';
 import * as userDomain from '../../../../src/modules/user/user-domain';
-import { getStoppingState, isFeatureEnabled } from '../../../../src/config/conf';
+import { getStoppingState } from '../../../../src/config/conf';
 import { meterManager } from '../../../../src/config/tracing';
 import '../../../../src/modules/attributes/internalObject-registrationAttributes';
 import { schemaAttributesDefinition } from '../../../../src/schema/schema-attributes';
@@ -122,7 +122,6 @@ vi.mock('../../../../src/modules/settings/settings-attributes', () => ({
 vi.mock('../../../../src/database/session', () => ({
   findSessionByRawId: vi.fn(),
   killSessionByRawId: vi.fn(),
-  getSessionMiddleware: vi.fn(),
 }));
 
 vi.mock('../../../../src/listener/UserActionListener', () => ({
@@ -158,7 +157,6 @@ vi.mock('../../../../src/config/conf', async (importOriginal: any) => {
       return apiEnabled.value;
     },
     getStoppingState: vi.fn(() => false),
-    isFeatureEnabled: vi.fn(() => true),
     logApp: { ...actual.logApp, error: vi.fn(), warn: vi.fn() },
   };
 });
@@ -243,7 +241,6 @@ describe('session presence', () => {
     vi.clearAllMocks();
     store.reset();
     vi.mocked(getStoppingState).mockReturnValue(false);
-    vi.mocked(isFeatureEnabled).mockReturnValue(true);
     enablePresence(true);
     storeSession({ user: USER });
     listClusterNodes(true);
@@ -728,24 +725,21 @@ describe('session presence', () => {
     const OPEN = 1;
     const CLOSED = 3;
 
-    const mockSessionMiddleware = (sessionId: string, sessionData: unknown) => {
-      const middleware = (req: any, _res: unknown, next: () => void) => {
-        req.sessionID = sessionId;
-        req.session = sessionData;
-        next();
-      };
-      vi.mocked(session.getSessionMiddleware).mockResolvedValue(middleware as any);
+    // The session is read before the presence hook runs (onWsSessionConnect)
+    let connectSession: { sessionID: string; session: unknown };
+    const readSession = (sessionId: string, sessionData: unknown) => {
+      connectSession = { sessionID: sessionId, session: sessionData };
     };
 
     const buildContext = (readyState = OPEN) => {
       const socket = { readyState, OPEN };
-      const request = { ip: '10.0.0.1' };
+      const request = { ip: '10.0.0.1', ...connectSession };
       return { extra: { socket, request } } as any;
     };
 
     it('should track an authenticated socket until it closes, with the origin of an explicit logout', async () => {
       const sessionId = nextSessionId();
-      mockSessionMiddleware(sessionId, { user: USER });
+      readSession(sessionId, { user: USER });
       const ctx = buildContext();
 
       await onSessionPresenceConnect(ctx);
@@ -761,7 +755,7 @@ describe('session presence', () => {
     it('should logout a tab opened before the feature was enabled', async () => {
       enablePresence(false);
       const sessionId = nextSessionId();
-      mockSessionMiddleware(sessionId, { user: USER });
+      readSession(sessionId, { user: USER });
       const ctx = buildContext();
 
       await onSessionPresenceConnect(ctx);
@@ -772,31 +766,8 @@ describe('session presence', () => {
       expect(session.killSessionByRawId).toHaveBeenCalledExactlyOnceWith(sessionId);
     });
 
-    it('should neither track nor logout without the SESSION_PRESENCE feature flag', async () => {
-      vi.mocked(isFeatureEnabled).mockReturnValue(false);
-      mockSessionMiddleware(nextSessionId(), { user: USER });
-      const ctx = buildContext();
-
-      await onSessionPresenceConnect(ctx);
-      await onSessionPresenceClose(ctx);
-      await sweepAfter(GRACE_PERIOD);
-
-      expect(session.getSessionMiddleware).not.toHaveBeenCalled();
-      expect(session.killSessionByRawId).not.toHaveBeenCalled();
-    });
-
-    it('should not logout a session tracked before the feature flag was disabled', async () => {
-      const sessionId = nextSessionId();
-      const connectionId = await registerSessionPresence(sessionId, ORIGIN) as string;
-      vi.mocked(isFeatureEnabled).mockReturnValue(false);
-      await unregisterSessionPresence(sessionId, connectionId);
-      await sweepAfter(GRACE_PERIOD);
-
-      expect(session.killSessionByRawId).not.toHaveBeenCalled();
-    });
-
     it('should not track an unauthenticated socket', async () => {
-      mockSessionMiddleware(nextSessionId(), {});
+      readSession(nextSessionId(), {});
       const ctx = buildContext();
 
       await onSessionPresenceConnect(ctx);
@@ -806,7 +777,7 @@ describe('session presence', () => {
     });
 
     it('should not track a socket closed while its session was parsed', async () => {
-      mockSessionMiddleware(nextSessionId(), { user: USER });
+      readSession(nextSessionId(), { user: USER });
       const ctx = buildContext(CLOSED);
 
       await onSessionPresenceConnect(ctx);
@@ -817,7 +788,7 @@ describe('session presence', () => {
 
     it('should release a socket closed while it was registered', async () => {
       const sessionId = nextSessionId();
-      mockSessionMiddleware(sessionId, { user: USER });
+      readSession(sessionId, { user: USER });
       const ctx = buildContext();
       // The close hook runs while the lease is written: it finds nothing to unregister
       vi.mocked(store.saveSessionLeases).mockImplementationOnce(async () => {
@@ -831,7 +802,7 @@ describe('session presence', () => {
     });
 
     it('should reject the socket of a session being logged out', async () => {
-      mockSessionMiddleware(nextSessionId(), { user: USER });
+      readSession(nextSessionId(), { user: USER });
       vi.mocked(store.saveSessionLeases).mockResolvedValueOnce(undefined);
 
       await expect(onSessionPresenceConnect(buildContext())).resolves.toBe(false);
@@ -839,7 +810,7 @@ describe('session presence', () => {
 
     it('should keep tracking a socket whose lease failed to be written', async () => {
       const sessionId = nextSessionId();
-      mockSessionMiddleware(sessionId, { user: USER });
+      readSession(sessionId, { user: USER });
       vi.mocked(store.saveSessionLeases).mockRejectedValueOnce(new Error('Redis unavailable'));
       const ctx = buildContext();
 
@@ -849,7 +820,10 @@ describe('session presence', () => {
     });
 
     it('should accept the socket even if the presence fails', async () => {
-      vi.mocked(session.getSessionMiddleware).mockRejectedValue(new Error('store unavailable'));
+      readSession(nextSessionId(), { user: USER });
+      vi.mocked(userDomain.userWithOrigin).mockImplementationOnce(() => {
+        throw new Error('origin unavailable');
+      });
 
       await expect(onSessionPresenceConnect(buildContext())).resolves.toBeUndefined();
     });

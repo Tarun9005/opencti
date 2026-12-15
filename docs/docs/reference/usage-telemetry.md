@@ -105,6 +105,7 @@ All AI usage counters are backend-agnostic: the same counter is incremented whet
 - The number of Ask AI queries, broken down by feature (`fix_spelling`, `make_shorter`, `make_longer`, `change_tone`, `summarize`, `explain`, `container_report`, `summarize_files`, `convert_files_to_stix`, `activity`, `forecast`, `history`, `container_summary`)
 - The number of direct XTM One agent calls, broken down by channel (`direct`, `direct_files`)
 - The number of playbook AI agent component runs
+- The number of playbook "Run XTM One flow" component runs
 - Whether the built-in LLM configuration is enabled, with the provider type as dimension (`mistralai`, `openai`, `azureopenai`, `other`, or `none` when disabled)
 - Whether XTM One is configured (URL and token)
 - Whether the Filigran chatbot AI CGU has been accepted
@@ -183,6 +184,8 @@ All AI usage counters are backend-agnostic: the same counter is incremented whet
 ### Workflows
 
 - The number of workflow definitions published
+- The number of workflow definitions published, broken down by entity type (e.g. `report`) and scope (`global` or `request_access`), since the last telemetry export
+- Whether a published workflow exists for each entity type that can hold one (1 or 0; a draft that was never published does not count), and the number of entity types with a published workflow
 - The number of request-access workflow definitions published
 - The number of request-access workflow migrations
 - The number of access requests approved

@@ -69,6 +69,9 @@
       },
       "playground": {
         "force_disabled_introspection": true
+      },
+      "ws": {
+        "session_check_ttl": 5000
       }
     },
     "telemetry": {
@@ -93,6 +96,9 @@
       "secure_by_default": false
     },
     "authentication": {
+      "secure_by_default": false
+    },
+    "data_sharing": {
       "secure_by_default": false
     },
     "health_access_key": "ChangeMe",
@@ -251,7 +257,6 @@
     "xtm_one_url": "https://common.xtm1.filigran.io",
     "xtm_one_token": "",
     "openaev_url": "",
-    "openaev_token": "",
     "openaev_tenant_id": "",
     "opencrq_url": "",
     "opencrq_api_url": "",

@@ -283,7 +283,7 @@ export const userWithOrigin = <T extends OriginUser>(req: OriginRequest, user: T
   return { ...user, origin };
 };
 
-const extractTokenFromBearer = (authorization: string | undefined) => {
+export const extractTokenFromBearer = (authorization: string | undefined) => {
   const isBearer = authorization && authorization.startsWith(BEARER);
   return isBearer ? authorization.substring(BEARER.length) : null;
 };
@@ -558,12 +558,12 @@ export const getAvailableDataSharingMarkings = async (context: AuthContext, user
   return computeAvailableMarkings(maxMarkings, allMarkings);
 };
 
-export const checkUserCanShareMarkings = async (context: AuthContext, user: AuthUser, markingsToShare: Pick<StoreMarkingDefinition, 'definition_type' | 'x_opencti_order'>[]) => {
+export const checkUserCanShareMarkings = async (context: AuthContext, user: AuthUser, markingsToShare: StoreMarkingDefinition[]) => {
   const shareableMarkings = await getAvailableDataSharingMarkings(context, user);
   const contentMaxMarkingsIsShareable = markingsToShare.every((m) => (
     shareableMarkings.some((shareableMarking) => m.definition_type === shareableMarking.definition_type && m.x_opencti_order <= shareableMarking.x_opencti_order)));
   if (!contentMaxMarkingsIsShareable) {
-    throw ForbiddenAccess('You are not allowed to share these markings', { markings: markingsToShare });
+    throw ForbiddenAccess('You are not allowed to share these markings', { markings: markingsToShare.map((m) => m.id) });
   }
 };
 
@@ -1622,16 +1622,19 @@ export const meEditField = async (context: AuthContext, user: AuthUser & Partial
     if (!ME_USER_MODIFIABLE_ATTRIBUTES.includes(key)) {
       throw ForbiddenAccess();
     }
+    // A session that must change its expired password can only change the password
+    if (context.password_change_required && key !== 'password') {
+      throw ForbiddenAccess();
+    }
     // The bootstrap wizard is for administrators only
     if (key === 'bootstrap_wizard_skipped' && !isUserHasCapability(user, BYPASS)) {
       throw ForbiddenAccess();
     }
   });
   const hasPasswordInput = inputs.some((i) => i.key === 'password');
-  // Check password confirmation in case of password change
-  // Skip current password check if the password is expired (force change scenario)
-  const passwordExpired = isPasswordExpired(user);
-  if (hasPasswordInput && !passwordExpired) {
+  // On a password change, confirm with the current password unless the session is flagged for a forced change.
+  const forcedPasswordChange = context.password_change_required === true;
+  if (hasPasswordInput && !forcedPasswordChange) {
     if (typeof password !== 'string' || password.length === 0) {
       throw FunctionalError('The current password you have provided is not valid');
     }
@@ -1644,9 +1647,9 @@ export const meEditField = async (context: AuthContext, user: AuthUser & Partial
     }
   }
   const updatedUser = await userEditField(context, user, userId, inputs);
-  // If password was expired, kill all other sessions of this user (force change scenario),
-  // only once the new password is saved: a refused change leaves everything as it was
-  if (hasPasswordInput && passwordExpired) {
+  // After a forced change, end the other sessions of this user, only once the new password
+  // is saved: a refused change leaves everything as it was
+  if (hasPasswordInput && forcedPasswordChange) {
     await killOtherUserSessions(userId, context.req?.session?.id);
   }
   return updatedUser;
@@ -2103,6 +2106,16 @@ export const lockAccountAfterFailedAttempts = async (user: Pick<BasicStoreEntity
   await userEditField(context, SYSTEM_USER, user.id, [{ key: 'account_status', value: [ACCOUNT_STATUS_LOCKED] }]);
 };
 
+// A failed local login whose lockout consequences wait for the other form providers.
+// With force_local, the local is tried before them: an LDAP user then fails locally first, and that failure only counts
+// if every provider fails too. settle applies it (Locked account, lock event and emails) and returns the error to throw,
+// release undoes the attempt
+export class DeferredLocalAuthFailure extends Error {
+  constructor(readonly settle: () => Promise<Error>, readonly release: () => Promise<void>) {
+    super('Local authentication failed, its lockout is deferred');
+  }
+}
+
 // countsAttempt is false for the login form when the local auth is disabled: the password cannot log in,
 // so its attempts must neither be counted nor lock an account that logs in with another provider
 // source tells where the attempt comes from (login form or Basic auth), for the activity event of a lock
@@ -2111,10 +2124,11 @@ export const login = async (
   email: string,
   password: string,
   sourceIp?: string,
-  { countsAttempt = true, source = 'form', checkAccount }: {
+  { countsAttempt = true, source = 'form', checkAccount, deferFailure = false }: {
     countsAttempt?: boolean;
     source?: UserLockSource;
     checkAccount?: (user: BasicStoreEntityUser | undefined) => void;
+    deferFailure?: boolean;
   } = {},
 ) => {
   const user = await getUserByEmail(email);
@@ -2134,10 +2148,26 @@ export const login = async (
   // A service account has no password to check.
   const isPasswordChecked = !!user && !!dbPassword && !(lockout && isAccountDisabled(user));
   if (!user || !dbPassword || !isPasswordChecked || !bcrypt.compareSync(password, dbPassword)) {
-    if (user && attempt?.locksAccount) {
-      await lockAccountAfterFailedAttempts(user);
+    const settle = async () => {
+      if (!attempt) {
+        return AuthenticationFailure();
+      }
+      // A deferred failure is settled once the other providers answered: a login accepted or an administrator reset
+      // may have deleted its lock meanwhile, which must not come back. Without its lock (also below the max attempts),
+      // it is a usual failure. The account may also have become external (LDAP login), so it is reloaded before being locked
+      if (deferFailure && !(await attempt.holdsLock())) {
+        return AuthenticationFailure();
+      }
+      if (user && attempt.locksAccount) {
+        await lockAccountAfterFailedAttempts(deferFailure ? (await getUserByEmail(email)) ?? user : user);
+      }
+      return attempt.reject({ source, ip: sourceIp });
+    };
+    // The attempt is already counted, so that parallel guesses stay capped: only its consequences wait
+    if (deferFailure && attempt) {
+      throw new DeferredLocalAuthFailure(settle, attempt.release);
     }
-    throw attempt ? await attempt.reject({ source, ip: sourceIp }) : AuthenticationFailure();
+    throw await settle();
   }
   // A right password is not a failure: its attempt is undone, the other failures are kept.
   // The caller clears the lockout once the login is fully accepted (IP whitelist, local auth enabled, API access, MFA)
@@ -2201,13 +2231,43 @@ export const sessionLogin = async (context: AuthContext, input: UserLoginInput) 
   let loggedUser;
   // don't send error immediately until all providers have failed
   const deferredErrors: (() => void)[] = [];
-  // Try registered providers first
   const body = { username: input.email, password: input.password };
   const formProviders = R.filter((p) => p.type === 'FORM', PROVIDERS);
-  for (let index = 0; index < formProviders.length; index += 1) {
+  const settings = await getSettings(context) as Pick<BasicStoreSettings, 'local_auth'>;
+  // Local auth can be force to be enabled in env with force_local, in which case any other configuration is bypass
+  const isLocalAuthForced = isLocalAuthForcedEnabledFromEnv();
+  const isLocalAuthEnabled = isLocalAuthForced || !!settings.local_auth?.enabled;
+  let localError: unknown;
+  const tryLocal = async ({ deferFailure = false } = {}) => {
+    // The source IP is checked against the IP whitelist before the lockout counts the attempt.
+    // With the local auth disabled, only the built-in admin can log in here: the attempts are not counted
+    const { user, provider } = await new Promise<PassportAuthenticationResult>((resolve) => {
+      passport.authenticate(LOCAL_STRATEGY_IDENTIFIER, {}, (err: unknown, authUser: BasicStoreEntityUser | false | undefined, info: unknown) => {
+        localError = err;
+        if (err || info) {
+          logApp.warn('Token authenticate error', { cause: err, info, provider: LOCAL_STRATEGY_IDENTIFIER });
+        }
+        resolve({ user: authUser, provider: LOCAL_STRATEGY_IDENTIFIER });
+      })({ body, ip: context.req?.ip, isLocalAuthEnabled, deferFailure });
+    });
+    if (user && (isLocalAuthEnabled || user.id === OPENCTI_ADMIN_UUID)) {
+      await checkIpWhitelistOnLogin(context.req?.ip, user.id);
+      // The right password already undid its own attempt in login(). With MFA, the other failures are kept
+      // until a valid MFA code, otherwise logging in again would reset them between MFA guesses
+      return sessionAuthenticateUser(context, context.req!, user, provider);
+    }
+    return undefined;
+  };
+  // force_local is a recovery mode: the local is tried first, so that a faulty provider (an LDAP that never answers) cannot block it.
+  // Its failure only counts in the lockout if the other form providers fail too
+  if (isLocalAuthForced) {
+    loggedUser = await tryLocal({ deferFailure: formProviders.length > 0 });
+  }
+  // Then the registered form providers (tried first, unless the local is forced)
+  for (let index = 0; !loggedUser && index < formProviders.length; index += 1) {
     const auth = formProviders[index];
     const { user, provider } = await new Promise<PassportAuthenticationResult>((resolve) => {
-      passport.authenticate(auth.provider, {}, (err: unknown, authUser: BasicStoreEntityUser | false | undefined, info: unknown) => {
+      const onResult = (err: unknown, authUser: BasicStoreEntityUser | false | undefined, info: unknown) => {
         if (err || info) {
           // @ts-expect-error _strategy is an undocumented passport API
           const authLogger = passport._strategy(auth.provider).logger;
@@ -2218,7 +2278,14 @@ export const sessionLogin = async (context: AuthContext, input: UserLoginInput) 
           }
         }
         resolve({ user: authUser, provider: auth.provider });
-      })({ body });
+      };
+      // A provider can also throw, as an LDAP with an invalid url: it is a failure, the next one is tried
+      try {
+        passport.authenticate(auth.provider, {}, onResult)({ body });
+      } catch (err) {
+        logApp.warn('Form provider failed to authenticate', { cause: err, provider: auth.provider });
+        onResult(err, false, undefined);
+      }
     });
     // As soon as credential is validated, stop looking for another provider
     if (user) {
@@ -2230,37 +2297,24 @@ export const sessionLogin = async (context: AuthContext, input: UserLoginInput) 
       if (!loggedUser.otp_activated) {
         await clearLocalAuthLockout(input.email);
       }
-      break;
     }
   }
   // Try local is activated
-  const settings = await getSettings(context) as Pick<BasicStoreSettings, 'local_auth'>;
-  // Local auth can be force to be enabled in env with force_local, in which case any other configuration is bypass
-  const isLocalAuthEnabled = isLocalAuthForcedEnabledFromEnv() || !!settings.local_auth?.enabled;
-  let localError: unknown;
-  if (!loggedUser) {
-    // The source IP is checked against the IP whitelist before the lockout counts the attempt.
-    // With the local auth disabled, only the built-in admin can log in here: the attempts are not counted
-    const { user, provider } = await new Promise<PassportAuthenticationResult>((resolve) => {
-      passport.authenticate(LOCAL_STRATEGY_IDENTIFIER, {}, (err: unknown, authUser: BasicStoreEntityUser | false | undefined, info: unknown) => {
-        localError = err;
-        if (err || info) {
-          logApp.warn('Token authenticate error', { cause: err, info, provider: LOCAL_STRATEGY_IDENTIFIER });
-        }
-        resolve({ user: authUser, provider: LOCAL_STRATEGY_IDENTIFIER });
-      })({ body, ip: context.req?.ip, isLocalAuthEnabled });
-    });
-    if (user && (isLocalAuthEnabled || user.id === OPENCTI_ADMIN_UUID)) {
-      await checkIpWhitelistOnLogin(context.req?.ip, user.id);
-      // The right password already undid its own attempt in login(). With MFA, the other failures are kept
-      // until a valid MFA code, otherwise logging in again would reset them between MFA guesses
-      loggedUser = await sessionAuthenticateUser(context, context.req!, user, provider);
+  if (!loggedUser && !isLocalAuthForced) {
+    loggedUser = await tryLocal();
+  }
+  if (localError instanceof DeferredLocalAuthFailure) {
+    // Another provider logged the user in: the local failure is undone. Otherwise it counts, and can lock
+    if (loggedUser) {
+      await localError.release();
+    } else {
+      localError = await localError.settle();
     }
   }
   if (loggedUser) {
     // After session creation, check if the password is expired.
     // The session is kept so the user can call meEdit to set a new password.
-    if (isPasswordExpired(loggedUser)) {
+    if (isPasswordExpired(loggedUser, { localPassword: isLocalPasswordSession(context.req?.session) })) {
       throw PasswordChangeRequired();
     }
     // [SECURITY] api_token plaintext is no longer returned from the login mutation.
@@ -2540,7 +2594,7 @@ export const authenticateUserByBasicAuth = async (context: AuthContext, req: Ori
       throw ForbiddenAccess('You are not allowed to use API basic auth');
     }
     await clearLocalAuthLockout(basicAuth.username);
-    const authenticatedUser = await internalAuthenticateUser(context, req, user);
+    const authenticatedUser = await internalAuthenticateUser(context, req, user, { localPassword: true });
     // After a successful login only, from the account just loaded by login() rather than from the cache
     warnApiBasicAuthTwoFactor(loggedUser, settings);
     return authenticatedUser;
@@ -2626,7 +2680,7 @@ export const authenticateUserByUserId = async (context: AuthContext, req: Origin
   throw FunctionalError('Cannot identify user with id');
 };
 
-const internalAuthenticateUser = async (context: AuthContext, req: OriginRequest, user: AuthUser) => {
+const internalAuthenticateUser = async (context: AuthContext, req: OriginRequest, user: AuthUser, { localPassword = false }: { localPassword?: boolean } = {}) => {
   let authenticatedUser = user;
   const settings = await getEntityFromCache<BasicStoreSettings>(context, SYSTEM_USER, ENTITY_TYPE_SETTINGS);
   const synchronizedUpsert = req.headers['synchronized-upsert'] === 'true';
@@ -2641,7 +2695,8 @@ const internalAuthenticateUser = async (context: AuthContext, req: OriginRequest
       throw FunctionalError(`Cant impersonate applicant ${applicantId}`);
     }
   }
-  validateUser(authenticatedUser, settings);
+  // An impersonated applicant never authenticated with its own password
+  validateUser(authenticatedUser, settings, { localPassword: localPassword && authenticatedUser === user });
   return userWithOrigin(
     req,
     authenticatedUser,
@@ -2650,13 +2705,43 @@ const internalAuthenticateUser = async (context: AuthContext, req: OriginRequest
 };
 
 /**
+ * Returns true when a session was opened with the local password of the user.
+ * A session without provider is handled as a local one.
+ */
+export const isLocalPasswordSession = (session: { session_provider?: string } | undefined | null) => {
+  return !session?.session_provider || session.session_provider === LOCAL_STRATEGY_IDENTIFIER;
+};
+
+/**
+ * Password validity to apply for a session user: the one carried by the login until the user is in the
+ * cache, then its current one, including a value cleared by a password change (an absent cache field
+ * would otherwise keep the one of the login).
+ */
+export const sessionPasswordValidUntil = (
+  sessionUser: { password_valid_until?: Date | null },
+  logged: { password_valid_until?: Date | null } | undefined,
+) => {
+  return logged ? (logged.password_valid_until ?? null) : sessionUser.password_valid_until;
+};
+
+/**
  * Returns true when the user must change the password before using the platform.
+ * An external user (SSO, LDAP...) only has to change it when it authenticated with its local password.
+ * The password of the configuration admin is set by the platform configuration: it never expires.
  *
  * @param {AuthUser} user
+ * @param {boolean} [opts.localPassword] - When false, the user authenticated without its local password
+ * (other provider, API token). Defaults to true.
  * @returns {boolean}
  */
-export const isPasswordExpired = (user: Pick<AuthUser, 'password_valid_until'>) => {
-  if (user.password_valid_until == null) {
+export const isPasswordExpired = (
+  user: Pick<AuthUser, 'password_valid_until' | 'external'> & { id?: string },
+  { localPassword = true }: { localPassword?: boolean } = {},
+) => {
+  if (user.id === OPENCTI_ADMIN_UUID || user.password_valid_until == null) {
+    return false;
+  }
+  if (user.external === true && !localPassword) {
     return false;
   }
   // Use an inclusive comparison: if validity is set to "now", login must be blocked immediately.
@@ -2673,7 +2758,11 @@ export const isPasswordExpired = (user: Pick<AuthUser, 'password_valid_until'>) 
  *   Used at session creation so the user can authenticate and be redirected to the password screen.
  * @throws {AuthenticationFailure} if the user has an invalid account status.
  */
-const validateUser = (user: AuthUser, settings: BasicStoreSettings, { skipForcePasswordCheck = false }: { skipForcePasswordCheck?: boolean } = {}) => {
+const validateUser = (
+  user: AuthUser,
+  settings: BasicStoreSettings,
+  { skipForcePasswordCheck = false, localPassword = true }: { skipForcePasswordCheck?: boolean; localPassword?: boolean } = {},
+) => {
   // Check organization consistency
   if (!isBypassUser(user) && settings.platform_organization && user.organizations.length === 0 && !user.user_service_account) {
     throw AuthenticationFailure('You can\'t login without an organization');
@@ -2684,7 +2773,7 @@ const validateUser = (user: AuthUser, settings: BasicStoreSettings, { skipForceP
   }
   // Require users with expired password validity to update their password before using the platform.
   // Skipped at session creation so the user can authenticate and be redirected to the change-password screen.
-  if (!skipForcePasswordCheck && isPasswordExpired(user)) {
+  if (!skipForcePasswordCheck && isPasswordExpired(user, { localPassword })) {
     throw PasswordChangeRequired();
   }
 };
@@ -2701,7 +2790,8 @@ export const sessionAuthenticateUser = async (context: AuthContext, req: Express
     logged = platformUsers.get(user.internal_id);
   }
   const settings = await getEntityFromCache<BasicStoreSettings>(context, SYSTEM_USER, ENTITY_TYPE_SETTINGS);
-  // Password expiration is enforced after login by the frontend guard on /change-password.
+  // An expired password still opens a session, so that the user can change it: the session is then limited
+  // to the password change (see createAuthenticatedContext and checkOTPValidationStatus).
   validateUser(logged!, settings, { skipForcePasswordCheck: true });
   // Any accepted session login (local, LDAP, SSO, certificate or headers) resets the local lockout.
   // With MFA, only a valid MFA code resets it (otpUserLogin)
@@ -2739,7 +2829,7 @@ export const sessionAuthenticateUser = async (context: AuthContext, req: Express
 export const JWT_TOKEN_PREFIX = 'ey';
 type SessionEndRequest = { sessionID?: string; session?: { user?: unknown; regenerate?: (callback: (err?: unknown) => void) => void } };
 type RequestSession = { regenerate: (callback: (err?: unknown) => void) => void };
-type SessionAuthRequest = OriginRequest & { session?: RequestSession & { user?: { id: string; session_creation?: string } } };
+type SessionAuthRequest = OriginRequest & { session?: RequestSession & { user?: { id: string; session_creation?: string; password_valid_until?: Date | null } } };
 
 // The ended session must not stay on the request: the end of the request would save it again.
 // The request gets a new empty session instead, as the rest of the request may still use one: a login
@@ -2881,8 +2971,14 @@ export const authenticateUserFromRequest = async (context: AuthContext, req: Ses
       await endSessionOverMaxLifetime(req, userWithOrigin(req, { ...sessionUser, ...logged }) as AuthUser);
       return undefined;
     }
-    const authUser = await resolveSessionUser(context, req.session!, sessionUser);
-    return authUser ? userWithOrigin(req, authUser) : undefined;
+    const resolvedUser = await resolveSessionUser(context, req.session!, sessionUser);
+    if (!resolvedUser) {
+      return undefined;
+    }
+    // The users cache holds the current expiry: a cleared or renewed date wins over the one kept in the session
+    const platformUsers = await getEntitiesMapFromCache<AuthUser>(context, SYSTEM_USER, ENTITY_TYPE_USER);
+    const logged = platformUsers.get(sessionUser.id);
+    return userWithOrigin(req, { ...resolvedUser, password_valid_until: sessionPasswordValidUntil(sessionUser, logged) });
   }
   // endregion
   // region Direct authentication
